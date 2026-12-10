@@ -1,6 +1,6 @@
 # who_moved_my_banner.py
+# 2026-12-10  Jonghyun Park w/ Claude  - v1.2: EXTRA_URLS 는 TARGET_SITES 밖 site 라도 본다 (전에는 걸러져 빠졌다)
 # 2026-12-10  Jonghyun Park w/ Claude  - v1.1: 기준 때 컴포넌트 캡처를 남겨 메일 본문에 기준 / 지금 이미지를 나란히 넣는다
-# 2026-12-09  Jonghyun Park w/ Claude  - v1.0: 캠페인 페이지 컴포넌트 사라짐 · 비어 있음 감지 + 본인 메일 알림
 r"""
 who_moved_my_banner - 캠페인 페이지의 컴포넌트가 조용히 사라지거나 비어 버리면 알린다.
 
@@ -204,11 +204,12 @@ def load_targets(sites_filter: list[str] | None) -> list[tuple[str, str]]:
                 rows.append((str(site).strip().lower(), str(url).strip()))
         finally:
             wb.close()
-    rows += [(s.lower(), u) for s, u in EXTRA_URLS]
+    # EXTRA_URLS 는 TARGET_SITES 밖 site 라도 본다 (--sites 를 줬을 때만 그 site 로 거른다)
+    rows = [(s, u, False) for s, u in rows] + [(s.lower(), u, True) for s, u in EXTRA_URLS]
     want = [s.lower() for s in (sites_filter or TARGET_SITES)]
     seen, out = set(), []
-    for site, url in rows:
-        if want and site not in want:
+    for site, url, extra in rows:
+        if want and site not in want and not (extra and not sites_filter):
             continue
         if not url.lower().startswith("http") or any(x in url for x in EXCLUDE_URLS):
             continue

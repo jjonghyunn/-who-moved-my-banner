@@ -26,7 +26,7 @@ Products rotating is fine. Sections vanishing is not.
 | `URL_XLSX`, `URL_SHEET`, `URL_COL_*` | 대상 URL 을 읽을 워크북 · 시트 · 열 (site, url, 올해/작년 구분). `None` 이면 워크북을 안 읽는다 |
 | `URL_YEAR_SKIP` | 이 값인 행(작년 URL 등)은 뺀다 |
 | `TARGET_SITES` | 볼 site 코드. 빈 리스트면 시트의 전부 |
-| `EXTRA_URLS` / `EXCLUDE_URLS` | 워크북 밖에서 더 볼 `(site, url)` / 뺄 URL (부분일치) |
+| `EXTRA_URLS` / `EXCLUDE_URLS` | 워크북 밖에서 더 볼 `(site, url)` (`TARGET_SITES` 밖 site 도 본다) / 뺄 URL (부분일치) |
 | `IGNORE_TYPES` | 컴포넌트로 치지 않을 종류 (여백 컴포넌트 등) |
 | `EMPTY_HEIGHT_RATIO`, `EMPTY_MIN_BASE_HEIGHT` | '비어 있음' 높이 기준 |
 | `MOSTLY_GONE_RATIO` | 기준의 이 비율 미만만 잡히면 '대부분 사라짐' |
@@ -111,5 +111,6 @@ Register-ScheduledTask -TaskName "who_moved_my_banner" -Action $act -Trigger $t1
 
 ## 버전 이력
 
+- v1.2 (2026-12-10): `EXTRA_URLS` 는 `TARGET_SITES` 밖 site 라도 본다 (전에는 걸러져 빠졌다)
 - v1.1 (2026-12-10): 기준 때 컴포넌트 캡처를 남겨 메일 본문에 기준 / 지금 이미지를 나란히 넣는다, `--resend` 로 남아 있는 문제 다시 보내기
 - v1.0 (2026-12-09): 첫 공개. 사라짐 · 비어 있음 · 대부분 사라짐 · 열기 실패 감지, 두 번 확인, 중복 방지 · 복구 알림, 메일 폴더 이동, Outlook 멈춤 감지
