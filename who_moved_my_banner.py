@@ -1,4 +1,5 @@
 # who_moved_my_banner.py
+# 2026-12-10  Jonghyun Park w/ Claude  - v1.1: 기준 때 컴포넌트 캡처를 남겨 메일 본문에 기준 / 지금 이미지를 나란히 넣는다
 # 2026-12-09  Jonghyun Park w/ Claude  - v1.0: 캠페인 페이지 컴포넌트 사라짐 · 비어 있음 감지 + 본인 메일 알림
 r"""
 who_moved_my_banner - 캠페인 페이지의 컴포넌트가 조용히 사라지거나 비어 버리면 알린다.
@@ -21,6 +22,8 @@ who_moved_my_banner - 캠페인 페이지의 컴포넌트가 조용히 사라지
      - 문제가 보이면 페이지를 한 번 더 열어 두 번 다 보일 때만 문제로 친다 (레이지 로딩 오탐 방지)
   5) 새 문제가 있으면 메일 1통 (받는 사람 MAIL_TO, 비우면 나에게만). 같은 문제는 다시 안 보내고, 복구되면 다음 메일에 같이 적는다
      - 문제 페이지는 전체 캡처를 남겨 메일에 첨부한다
+     - 본문에 기준 때 컴포넌트 캡처와 지금 캡처를 나란히 넣는다 (사라짐은 기준 캡처만)
+       기준 캡처는 기준을 잡을 때 컴포넌트마다 한 번 찍어 output/baseline_shots 에 둔다
   6) 기준 갱신: 개수가 늘어난 종류는 새 상태를 기준으로 받아들인다. 줄어든 종류는 기준을 그대로 둔다
 
 실행:
@@ -28,6 +31,7 @@ who_moved_my_banner - 캠페인 페이지의 컴포넌트가 조용히 사라지
   python who_moved_my_banner.py --no-mail       # 메일 없이 결과만
   python who_moved_my_banner.py --sites uk,au   # 일부 site 만
   python who_moved_my_banner.py --rebaseline uk # 이 site(또는 URL 일부)의 기준을 지금 상태로 다시 잡기
+  python who_moved_my_banner.py --resend de     # 이 site 의 남아 있는 문제를 다시 메일로 ([재발송])
   python who_moved_my_banner.py --list          # 대상 URL 만 출력
 """
 from __future__ import annotations
@@ -80,6 +84,11 @@ MAIL_MOVE_TO_FOLDER: str = f"Alerts/{CAMPAIGN_TAG} component changes"
 MAIL_MOVE_WAIT_SEC: int = 300           # 보낸 메일이 받은편지함에 도착하기를 기다리는 상한(초). 못 오면 다음 실행 때 옮긴다
 MAIL_ATTACH_SHOTS: bool = True          # 문제 페이지 전체 캡처 첨부
 SHOT_JPEG_QUALITY: int = 60
+COMP_SHOTS: bool = True                 # 컴포넌트 캡처 (기준 / 지금 비교 이미지)
+COMP_SHOT_MAX_HEIGHT: int = 1500        # 컴포넌트 캡처는 위에서 이 높이까지만 (px)
+COMP_SHOT_TIMEOUT_MS: int = 15_000
+COMPARE_IMAGE_WIDTH: int = 420          # 메일 본문 비교 이미지 폭 (px)
+COMPARE_MAX_GONE_SHOTS: int = 3         # 사라짐 1건당 보여줄 기준 캡처 수
 
 # ─── 브라우저 ──────────────────────────────────────────────────────
 MAX_WORKERS: int = 3
@@ -106,6 +115,7 @@ ALERT_STATE_JSON: str = "_alert_state.json"
 HISTORY_CSV: str = "_history.csv"
 RUN_LOG: str = "_run_latest.log"
 SHOT_SUBDIR: str = "shots"
+BASELINE_SHOT_SUBDIR: str = "baseline_shots"
 
 # ─── Outlook 연결 ──────────────────────────────────────────────────
 # 새 Outlook(olk.exe)은 COM 을 지원하지 않아 창 없는 클래식 OUTLOOK.EXE(-Embedding)를 띄워 쓴다.
@@ -122,6 +132,19 @@ _OL_MAIL_ITEM = 0
 _OL_FOLDER_INBOX = 6
 _MAIL_MOVE_SCAN_LIMIT = 200     # 받은편지함에서 최근 몇 통까지 볼지
 _MAIL_MOVE_POLL_SEC = 5
+_MAPI_ATTACH_CONTENT_ID = "http://schemas.microsoft.com/mapi/proptag/0x3712001F"
+_COMP_ATTR = "data-wmmb-i"      # 컴포넌트 캡처용으로 요소에 붙이는 순번 속성
+
+# 순번 속성이 붙은 컴포넌트의 페이지 좌표. 반환: {x, y, w, h} 또는 null
+_RECT_JS = r"""
+(sel) => {
+  const el = document.querySelector(sel);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  return {x: Math.max(0, r.left + window.scrollX), y: Math.max(0, r.top + window.scrollY),
+          w: Math.round(r.width), h: Math.round(r.height)};
+}
+"""
 
 # 본문 컴포넌트 목록을 뽑는 JS. 반환: [{type, h, imgs, links, text}]
 _COMPONENTS_JS = r"""
@@ -151,12 +174,14 @@ _COMPONENTS_JS = r"""
     if (WRAP_RE.test(t) && !/^[a-z]{2}-g-/.test(t) && inner.length >= 2) items.push(...inner);
     else items.push(el);
   }
+  items = items.filter(el => !ignore.has(typeOf(el)));
+  items.forEach((el, i) => el.setAttribute(cfg.attr, String(i)));
   return items.map(el => ({
     type: typeOf(el), h: Math.round(H(el)),
     imgs: el.querySelectorAll('img, picture, video').length,
     links: el.querySelectorAll('a, button').length,
     text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 80),
-  })).filter(c => !ignore.has(c.type));
+  }));
 }
 """
 
@@ -197,7 +222,31 @@ def load_targets(sites_filter: list[str] | None) -> list[tuple[str, str]]:
 
 # ─── 페이지 관찰 ───────────────────────────────────────────────────
 
-def _open_and_read(browser, url: str, shot: Path | None = None) -> list[dict]:
+def _url_key(url: str) -> str:
+    import hashlib
+    return hashlib.md5(url.lower().rstrip("/").encode("utf-8")).hexdigest()[:10]
+
+
+def _capture_components(page, comps: list[dict], comp_dir: Path, prefix: str) -> None:
+    """컴포넌트마다 캡처해 c['shot'] 에 OUTPUT_DIR 기준 상대경로를 넣는다. 실패하면 빈 문자열 (다시 시도하지 않는다)."""
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    for i, c in enumerate(comps):
+        c["shot"] = ""
+        try:
+            r = page.evaluate(_RECT_JS, f'[{_COMP_ATTR}="{i}"]')
+            if not r or r["w"] < 1 or r["h"] < 1:
+                continue
+            p = comp_dir / f"{prefix}_{i:02d}_{re.sub(r'[^A-Za-z0-9_-]', '', c['type'])[:40]}.jpg"
+            page.screenshot(path=str(p), type="jpeg", quality=SHOT_JPEG_QUALITY, full_page=True,
+                            timeout=COMP_SHOT_TIMEOUT_MS,
+                            clip={"x": r["x"], "y": r["y"], "width": r["w"], "height": min(r["h"], COMP_SHOT_MAX_HEIGHT)})
+            c["shot"] = p.relative_to(OUTPUT_DIR).as_posix()
+        except Exception as e:
+            logger.debug("컴포넌트 캡처 실패 %s: %s", c.get("type"), e)
+
+
+def _open_and_read(browser, url: str, shot: Path | None = None,
+                   comp_dir: Path | None = None, comp_prefix: str = "") -> list[dict]:
     kwargs = {"locale": BROWSER_LOCALE, "viewport": BROWSER_VIEWPORT}
     if BROWSER_USER_AGENT:
         kwargs["user_agent"] = BROWSER_USER_AGENT
@@ -220,7 +269,10 @@ def _open_and_read(browser, url: str, shot: Path | None = None) -> list[dict]:
             page.mouse.wheel(0, SCROLL_STEP_PX)
             page.wait_for_timeout(SCROLL_WAIT_MS)
         page.wait_for_timeout(SETTLE_MS)
-        comps = page.evaluate(_COMPONENTS_JS, {"ignore": IGNORE_TYPES, "minH": MIN_COMPONENT_HEIGHT})
+        comps = page.evaluate(_COMPONENTS_JS, {"ignore": IGNORE_TYPES, "minH": MIN_COMPONENT_HEIGHT,
+                                               "attr": _COMP_ATTR})
+        if comp_dir is not None and COMP_SHOTS:
+            _capture_components(page, comps, comp_dir, comp_prefix)
         if shot is not None:
             shot.parent.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(shot), full_page=True, type="jpeg", quality=SHOT_JPEG_QUALITY)
@@ -249,14 +301,18 @@ def compare(base: list[dict], now: list[dict]) -> list[dict]:
             gone = bl[len(nl):] if nl else bl
             issues.append({"kind": "사라짐", "type": t, "n": len(bl) - len(nl),
                            "detail": f"{len(bl)}개 → {len(nl)}개. 기준 때 내용: "
-                                     + " / ".join((g.get('text') or '(글자 없음)')[:50] for g in gone[:3])})
+                                     + " / ".join((g.get('text') or '(글자 없음)')[:50] for g in gone[:3]),
+                           "base_shots": [g["shot"] for g in gone[:COMPARE_MAX_GONE_SHOTS] if g.get("shot")],
+                           "now_shot": ""})
         for i, (b, n) in enumerate(zip(bl, nl), 1):
             empty_items = (b["imgs"] + b["links"]) > 0 and (n["imgs"] + n["links"]) == 0
             shrunk = b["h"] >= EMPTY_MIN_BASE_HEIGHT and n["h"] < b["h"] * EMPTY_HEIGHT_RATIO
             if empty_items or shrunk:
                 why = "이미지·링크 0개" if empty_items else f"높이 {b['h']} → {n['h']}px"
                 issues.append({"kind": "비어 있음", "type": t, "n": i,
-                               "detail": f"{i}번째, {why}. 기준 때 내용: {(b.get('text') or '(글자 없음)')[:60]}"})
+                               "detail": f"{i}번째, {why}. 기준 때 내용: {(b.get('text') or '(글자 없음)')[:60]}",
+                               "base_shots": [b["shot"]] if b.get("shot") else [],
+                               "now_shot": n.get("shot") or ""})
     return issues
 
 
@@ -273,6 +329,11 @@ def merge_baseline(base: list[dict], now: list[dict]) -> list[dict]:
     for c in now:
         by_n.setdefault(c["type"], []).append(c)
     keep_now = {t for t, nl in by_n.items() if len(nl) >= len(by_b.get(t, []))}
+    # 기준 캡처는 처음 찍은 것을 유지한다 (같은 종류, 같은 순번). 기준에 없으면 이번에 찍은 것
+    for t in keep_now:
+        for b, n in zip(by_b.get(t, []), by_n[t]):
+            if b.get("shot") or ("shot" in b and "shot" not in n):
+                n["shot"] = b["shot"]
     out = [c for c in now if c["type"] in keep_now]
     out += [c for t, bl in by_b.items() if t not in keep_now for c in bl]
     return out
@@ -295,6 +356,24 @@ def _save_json(name: str, data: dict) -> None:
     tmp = OUTPUT_DIR / (name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(OUTPUT_DIR / name)
+
+
+def _prune_baseline_shots(baseline: dict) -> None:
+    """기준에서 더 이상 가리키지 않는 기준 캡처(기준을 다시 잡아 바뀐 것 등)를 지운다."""
+    root = OUTPUT_DIR / BASELINE_SHOT_SUBDIR
+    if not root.exists():
+        return
+    used = {c.get("shot") for v in baseline.values() for c in v.get("components", []) if c.get("shot")}
+    removed = 0
+    for p in root.rglob("*.jpg"):
+        if p.relative_to(OUTPUT_DIR).as_posix() not in used:
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+    if removed:
+        logger.info("🧹 쓰지 않는 기준 캡처 %d장 삭제", removed)
 
 
 def _append_history(rows: list[list[str]]) -> None:
@@ -347,7 +426,40 @@ def _self_address(ns) -> str:
     return user.Address
 
 
-def _mail_html(new: list[dict], still: list[dict], recovered: list[dict]) -> str:
+def _compare_html(rows: list[dict], images: list[tuple[str, Path]]) -> str:
+    """새 문제마다 기준 캡처 / 지금 캡처를 나란히. images 에 (cid, 경로) 를 채운다."""
+    import html as _h
+    esc = _h.escape
+
+    def img(rel: str) -> str:
+        p = OUTPUT_DIR / rel
+        if not rel or not p.exists():
+            return ""
+        cid = f"wmmb{len(images)}"
+        images.append((cid, p))
+        return f'<img src="cid:{cid}" width="{COMPARE_IMAGE_WIDTH}" style="border:1px solid #ccc">'
+
+    out = []
+    for r in rows:
+        base_imgs = "<br>".join(x for x in (img(s) for s in r.get("base_shots") or []) if x)
+        now_img = img(r.get("now_shot") or "")
+        if not base_imgs and not now_img and r["kind"] not in ("사라짐", "비어 있음"):
+            continue
+        left = base_imgs or '<span style="color:#999">기준 캡처 없음 (캡처 기능 추가 전에 잡힌 기준)</span>'
+        right = now_img or ('<span style="color:#c00">사라짐</span>' if r["kind"] == "사라짐"
+                            else '<span style="color:#999">캡처 없음</span>')
+        out.append(f'<p style="margin:14px 0 4px"><b>{esc(r["site"])}</b> · {esc(r["kind"])} · '
+                   f'<code>{esc(r["type"])}</code><br><a href="{esc(r["url"])}">{esc(r["url"])}</a></p>'
+                   '<table style="border-collapse:collapse;font-size:9pt" border="1" cellpadding="4">'
+                   '<tr style="background:#eee"><th>기준</th><th>지금</th></tr>'
+                   f'<tr><td valign="top">{left}</td><td valign="top">{right}</td></tr></table>')
+    if not out:
+        return ""
+    return '<p style="margin-top:18px"><b>기준 / 지금 비교</b></p>' + "".join(out)
+
+
+def _mail_html(new: list[dict], still: list[dict], recovered: list[dict],
+               images: list[tuple[str, Path]] | None = None) -> str:
     import html as _h
     esc = _h.escape
 
@@ -363,6 +475,8 @@ def _mail_html(new: list[dict], still: list[dict], recovered: list[dict]) -> str
     parts = ['<div style="font-family:Malgun Gothic,Arial;font-size:10.5pt">']
     if new:
         parts.append(f"<p><b>새로 발견 {len(new)}건</b></p>" + table(new))
+        if images is not None and COMP_SHOTS:
+            parts.append(_compare_html(new, images))
     if recovered:
         parts.append(f"<p><b>복구됨 {len(recovered)}건</b></p>" + table(recovered))
     if still:
@@ -372,7 +486,8 @@ def _mail_html(new: list[dict], still: list[dict], recovered: list[dict]) -> str
     return "".join(parts)
 
 
-def send_mail(new: list[dict], still: list[dict], recovered: list[dict], shots: list[Path]) -> bool:
+def send_mail(new: list[dict], still: list[dict], recovered: list[dict], shots: list[Path],
+              subject_tag: str = "") -> bool:
     try:
         outlook = _outlook_app()
         ns = outlook.GetNamespace("MAPI")
@@ -384,9 +499,14 @@ def send_mail(new: list[dict], still: list[dict], recovered: list[dict], shots: 
             head.append(f"새 문제 {len(new)}")
         if recovered:
             head.append(f"복구 {len(recovered)}")
-        subject = f"{MAIL_SUBJECT_PREFIX} {datetime.now():%m-%d %H:%M} {', '.join(head)} ({', '.join(sites)})"
+        subject = (f"{MAIL_SUBJECT_PREFIX}{subject_tag} {datetime.now():%m-%d %H:%M} "
+                   f"{', '.join(head)} ({', '.join(sites)})")
         mail.Subject = subject
-        mail.HTMLBody = _mail_html(new, still, recovered)
+        images: list[tuple[str, Path]] = []
+        mail.HTMLBody = _mail_html(new, still, recovered, images)
+        for cid, path in images:
+            inline = mail.Attachments.Add(str(path))
+            inline.PropertyAccessor.SetProperty(_MAPI_ATTACH_CONTENT_ID, cid)
         if MAIL_ATTACH_SHOTS:
             for s in shots:
                 if s.exists():
@@ -449,23 +569,30 @@ def move_alert_mails(wait_sec: int = 0) -> int:
 
 def check_one(browser, site: str, url: str, base: list[dict] | None, stamp: str) -> dict:
     res = {"site": site, "url": url, "now": None, "issues": [], "shot": None, "error": ""}
+    # 기준 캡처가 없는 컴포넌트가 있으면 이번에 컴포넌트마다 찍어 둔다 (기준 첫 저장, 기능 추가 직후 1회)
+    need_comp_shots = COMP_SHOTS and (base is None or any("shot" not in c for c in base))
+    ukey = _url_key(url)
     try:
-        now = _open_and_read(browser, url)
+        now = _open_and_read(browser, url,
+                             comp_dir=OUTPUT_DIR / BASELINE_SHOT_SUBDIR / ukey if need_comp_shots else None,
+                             comp_prefix=stamp)
     except Exception as e:
         now, res["error"] = [], str(e).splitlines()[0][:150]
     issues = compare(base, now) if base is not None else ([] if now else
                                                          [{"kind": "열기 실패", "type": "-", "n": 0, "detail": res["error"] or "컴포넌트 0개"}])
     if issues:
-        # 한 번 더 열어 두 번 다 보이는 문제만 남긴다 (+ 전체 캡처)
-        shot = OUTPUT_DIR / SHOT_SUBDIR / f"{CAMPAIGN_TAG}_{site}_{stamp}_{abs(hash(url)) % 10000:04d}.jpg"
+        # 한 번 더 열어 두 번 다 보이는 문제만 남긴다 (+ 전체 캡처, 지금 컴포넌트 캡처)
+        shot = OUTPUT_DIR / SHOT_SUBDIR / f"{CAMPAIGN_TAG}_{site}_{stamp}_{ukey[:4]}.jpg"
         try:
-            now2 = _open_and_read(browser, url, shot)
+            now2 = _open_and_read(browser, url, shot, comp_dir=OUTPUT_DIR / SHOT_SUBDIR / f"{stamp}_{ukey}",
+                                  comp_prefix=site)
             res["error"] = ""
         except Exception as e:
             now2, res["error"] = [], str(e).splitlines()[0][:150]
         issues2 = compare(base, now2) if base is not None else ([] if now2 else issues)
-        keys2 = {issue_key(url, i) for i in issues2}
-        issues = [i for i in issues if issue_key(url, i) in keys2]
+        keys1 = {issue_key(url, i) for i in issues}
+        # 두 번째 결과를 쓴다 (지금 컴포넌트 캡처가 여기에만 있다)
+        issues = [i for i in issues2 if issue_key(url, i) in keys1]
         if len(now2) > len(now):
             now = now2
         res["shot"] = shot if issues and shot.exists() else None
@@ -477,7 +604,7 @@ def check_one(browser, site: str, url: str, base: list[dict] | None, stamp: str)
     return res
 
 
-def run(sites_filter: list[str] | None, mail: bool, rebaseline: str | None) -> int:
+def run(sites_filter: list[str] | None, mail: bool, rebaseline: str | None, resend: str | None = None) -> int:
     from playwright.sync_api import sync_playwright
 
     targets = load_targets(sites_filter)
@@ -486,6 +613,12 @@ def run(sites_filter: list[str] | None, mail: bool, rebaseline: str | None) -> i
         return 0
     baseline = _load_json(BASELINE_JSON)
     alerts = _load_json(ALERT_STATE_JSON)
+    if resend:
+        # 이미 알린 문제를 '새 문제' 로 다시 다뤄 한 번 더 보낸다 (아직 문제가 남아 있을 때만 메일이 간다)
+        rs = resend.lower()
+        n0 = len(alerts)
+        alerts = {k: v for k, v in alerts.items() if not (v.get("site") == rs or rs in str(v.get("url", "")).lower())}
+        logger.info("🔁 재발송: 알림 기록 %d건을 지우고 다시 확인", n0 - len(alerts))
     stamp = datetime.now().strftime("%y%m%d_%H%M")
     run_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     logger.info("🔎 대상 %d개 페이지 (%s)", len(targets), ", ".join(sorted({s for s, _ in targets})))
@@ -543,7 +676,7 @@ def run(sites_filter: list[str] | None, mail: bool, rebaseline: str | None) -> i
 
     sent = False
     if mail and MAIL_ON_ISSUE and (new or recovered):
-        sent = send_mail(new, still, recovered, shots)
+        sent = send_mail(new, still, recovered, shots, "[재발송]" if resend else "")
     if mail and MAIL_ON_ISSUE:
         # 보낸 직후에는 도착을 기다려 옮기고, 보낸 게 없어도 지난 실행에서 못 옮긴 메일이 있으면 옮긴다
         move_alert_mails(MAIL_MOVE_WAIT_SEC if sent else 0)
@@ -553,6 +686,7 @@ def run(sites_filter: list[str] | None, mail: bool, rebaseline: str | None) -> i
         for row in new:
             alerts[issue_key(row["url"], row)] = {**row, "first_seen": run_at}
     _save_json(BASELINE_JSON, baseline)
+    _prune_baseline_shots(baseline)
     _save_json(ALERT_STATE_JSON, alerts)
     _append_history(hist)
     logger.info("✅ 완료: 페이지 %d · 새 문제 %d · 계속 %d · 복구 %d%s", len(results), len(new), len(still),
@@ -578,6 +712,7 @@ def main() -> None:
     ap.add_argument("--sites", help="쉼표 구분 site (예: uk,au). 미지정 시 TARGET_SITES")
     ap.add_argument("--no-mail", action="store_true", help="메일 없이 결과만")
     ap.add_argument("--rebaseline", help="이 site 또는 URL 일부의 기준을 지금 상태로 다시 잡는다")
+    ap.add_argument("--resend", help="이 site 또는 URL 일부의 남아 있는 문제를 다시 보낸다 (제목에 [재발송])")
     ap.add_argument("--list", action="store_true", help="대상 URL 만 출력")
     a = ap.parse_args()
     _setup_logging()
@@ -587,7 +722,7 @@ def main() -> None:
             print(s, u)
         return
     started = time.monotonic()
-    code = run(sites, mail=not a.no_mail, rebaseline=a.rebaseline)
+    code = run(sites, mail=not a.no_mail, rebaseline=a.rebaseline, resend=a.resend)
     logger.info("⏱️ 총 %d초", round(time.monotonic() - started))
     raise SystemExit(code)
 

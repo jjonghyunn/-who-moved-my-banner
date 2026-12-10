@@ -1,5 +1,5 @@
 # who-moved-my-banner  
-<sub>2026-12-09  Jonghyun Park w/ Claude</sub>  
+<sub>2026-12-10  Jonghyun Park w/ Claude</sub>  
 Checks campaign landing pages twice a day and tells you when a component quietly disappears.
 Products rotating is fine. Sections vanishing is not.
 
@@ -32,6 +32,7 @@ Products rotating is fine. Sections vanishing is not.
 | `MOSTLY_GONE_RATIO` | 기준의 이 비율 미만만 잡히면 '대부분 사라짐' |
 | `MAIL_TO` | 받는 사람. 비우면 Outlook 기본 계정 = 나에게만 |
 | `MAIL_MOVE_TO_FOLDER` | 받은 알림을 옮길 받은편지함 하위 폴더 (`/` 구분, 없으면 만든다, 비우면 안 옮김) |
+| `COMP_SHOTS`, `COMP_SHOT_MAX_HEIGHT`, `COMPARE_IMAGE_WIDTH` | 컴포넌트 캡처 (기준 / 지금 비교 이미지) 사용 여부, 캡처 최대 높이, 메일 이미지 폭 |
 | `MAX_WORKERS`, `BROWSER_*`, `SCROLL_*` | 브라우저 병렬 수, 스크롤(레이지 로딩) 설정 |
 
 ## 3. 실행
@@ -41,6 +42,7 @@ python who_moved_my_banner.py                 # 전체 확인 + 메일
 python who_moved_my_banner.py --no-mail       # 메일 없이 결과만
 python who_moved_my_banner.py --sites uk,au   # 일부 site 만
 python who_moved_my_banner.py --rebaseline uk # 이 site(또는 URL 일부)의 기준을 지금 상태로 다시 잡기
+python who_moved_my_banner.py --resend uk     # 이미 알린, 아직 남아 있는 문제를 다시 메일로 (제목에 [재발송])
 python who_moved_my_banner.py --list          # 대상 URL 만 출력
 ```
 
@@ -68,6 +70,8 @@ python who_moved_my_banner.py --list          # 대상 URL 만 출력
 
 - 새 문제가 있거나 지난번 문제가 복구되면 메일 1통. 같은 문제는 다시 보내지 않는다.
 - 메일이 실패하면 '알림 완료' 로 기록하지 않아 다음 실행 때 다시 보낸다.
+- 본문 표 아래에 **기준 / 지금 비교**: 새 문제마다 기준 때 그 컴포넌트 캡처와 지금 캡처를 나란히 넣는다 (사라짐은 기준 캡처만). 페이지 전체 캡처는 계속 첨부한다.
+  - 기준 캡처는 기준을 잡을 때 컴포넌트마다 한 번 찍는다 (위에서 `COMP_SHOT_MAX_HEIGHT` 까지). v1.0 으로 잡은 기준은 다음 실행 때 그 시점 모습으로 채워진다.
 - 보낸 직후 받은편지함에 도착하면 `MAIL_MOVE_TO_FOLDER` 로 옮긴다 (제목이 `MAIL_SUBJECT_PREFIX` 로 시작하는 것만).
 
 ### Outlook 연결 - 클래식, 새 Outlook 공통
@@ -83,7 +87,8 @@ python who_moved_my_banner.py --list          # 대상 URL 만 출력
 | `_alert_state.json` | 알림 보낸 열린 문제 |
 | `_history.csv` | 실행마다 URL 별 결과 누적 |
 | `_run_latest.log` | 마지막 실행 로그 (pythonw 예약 실행은 이것만 남는다) |
-| `shots/` | 문제 페이지 전체 캡처 |
+| `shots/` | 문제 페이지 전체 캡처 + 지금 컴포넌트 캡처 |
+| `baseline_shots/` | 기준 컴포넌트 캡처 (URL 별 폴더). 기준에서 빠진 캡처는 실행 끝에 지운다 |
 
 ## 7. 매일 자동 실행 (작업 스케줄러)
 
@@ -106,4 +111,5 @@ Register-ScheduledTask -TaskName "who_moved_my_banner" -Action $act -Trigger $t1
 
 ## 버전 이력
 
+- v1.1 (2026-12-10): 기준 때 컴포넌트 캡처를 남겨 메일 본문에 기준 / 지금 이미지를 나란히 넣는다, `--resend` 로 남아 있는 문제 다시 보내기
 - v1.0 (2026-12-09): 첫 공개. 사라짐 · 비어 있음 · 대부분 사라짐 · 열기 실패 감지, 두 번 확인, 중복 방지 · 복구 알림, 메일 폴더 이동, Outlook 멈춤 감지
