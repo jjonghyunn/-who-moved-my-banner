@@ -1,5 +1,5 @@
 # who-moved-my-banner  
-<sub>2026-12-10  Jonghyun Park w/ Claude</sub>  
+<sub>2026-12-15  Jonghyun Park w/ Claude</sub>  
 Checks campaign landing pages twice a day and tells you when a component quietly disappears.
 Products rotating is fine. Sections vanishing is not.
 
@@ -34,6 +34,7 @@ Products rotating is fine. Sections vanishing is not.
 | `MAIL_MOVE_TO_FOLDER` | 받은 알림을 옮길 받은편지함 하위 폴더 (`/` 구분, 없으면 만든다, 비우면 안 옮김) |
 | `COMP_SHOTS`, `COMP_SHOT_MAX_HEIGHT`, `COMPARE_IMAGE_WIDTH` | 컴포넌트 캡처 (기준 / 지금 비교 이미지) 사용 여부, 캡처 최대 높이, 메일 이미지 폭 |
 | `MAX_WORKERS`, `BROWSER_*`, `SCROLL_*` | 브라우저 병렬 수, 스크롤(레이지 로딩) 설정 |
+| `COOKIE_CONSENT_SELECTORS`, `COOKIE_WAIT_MS`, `COOKIE_HIDE_CSS` | 쿠키 동의 버튼, 버튼이 뜰 때까지 기다리는 시간, 닫기에 실패해도 캡처 전에 숨길 요소 |
 
 ## 3. 실행
 
@@ -57,19 +58,21 @@ python who_moved_my_banner.py --list          # 대상 URL 만 출력
 
 | 상태 | 조건 |
 |---|---|
-| 사라짐 | 종류별 개수가 기준보다 줄었다 |
-| 비어 있음 | 같은 종류 같은 순서인데 이미지와 링크가 0개가 됐거나, 높이가 `EMPTY_HEIGHT_RATIO` 미만으로 줄었다 |
+| 사라짐 | 종류별 개수가 기준보다 줄었다. 빠진 것은 기준과 지금의 문구(문구가 없으면 이미지 파일명)를 맞춰 보고 짝이 없는 기준 컴포넌트로 짚는다 |
+| 비어 있음 | 위처럼 짝지은 같은 종류인데 이미지와 링크가 0개가 됐거나, 높이가 `EMPTY_HEIGHT_RATIO` 미만으로 줄었다 |
 | 대부분 사라짐 | 잡힌 컴포넌트가 기준의 `MOSTLY_GONE_RATIO` 미만 (로드 실패일 수도 있음) |
 | 열기 실패 | HTTP 400 이상이거나 컴포넌트를 하나도 못 찾았다 |
 
 - **제품, 문구, 이미지가 바뀌는 건 비교하지 않는다.** 개수와 '비었는지' 만 본다.
 - 문제가 보이면 페이지를 **한 번 더 열어** 두 번 다 보일 때만 문제로 친다 (레이지 로딩 오탐 방지). 두 번째에 전체 캡처를 남겨 메일에 첨부한다.
-- 기준 갱신: 개수가 같거나 늘어난 종류는 지금 상태로 바꾸고, 줄어든 종류는 기준을 그대로 둔다. 의도된 개편이면 `--rebaseline`.
+- 기준 갱신: 개수가 같거나 늘어난 종류는 지금 상태로 바꾸고, 줄어든 종류는 기준을 그대로 둔다. 의도된 개편이면 `--rebaseline` (그 페이지의 열린 알림은 '복구됨' 없이 지운다).
+- 쿠키 동의 창은 늦게 뜨는 사이트가 있어 `COOKIE_WAIT_MS` 까지 기다려 닫고, 그래도 남으면 캡처 전에 `COOKIE_HIDE_CSS` 로 숨긴다. 창이 안 뜨는 사이트는 페이지마다 그만큼 더 걸린다.
 
 ## 5. 메일
 
 - 새 문제가 있거나 지난번 문제가 복구되면 메일 1통. 같은 문제는 다시 보내지 않는다.
 - 메일이 실패하면 '알림 완료' 로 기록하지 않아 다음 실행 때 다시 보낸다.
+- 같은 site 의 여러 페이지에서 같은 컴포넌트(같은 문구)가 같은 상태면 **한 건으로 묶고** 페이지 목록을 붙인다. 공통 띠배너 하나가 빠졌을 때 페이지 수만큼 알림이 오지 않게 한다. 전체 캡처도 첫 페이지 1장만 첨부한다.
 - 본문 표 아래에 **기준 / 지금 비교**: 새 문제마다 기준 때 그 컴포넌트 캡처와 지금 캡처를 나란히 넣는다 (사라짐은 기준 캡처만). 페이지 전체 캡처는 계속 첨부한다.
   - 기준 캡처는 기준을 잡을 때 컴포넌트마다 한 번 찍는다 (위에서 `COMP_SHOT_MAX_HEIGHT` 까지). v1.0 으로 잡은 기준은 다음 실행 때 그 시점 모습으로 채워진다.
 - 보낸 직후 받은편지함에 도착하면 `MAIL_MOVE_TO_FOLDER` 로 옮긴다 (제목이 `MAIL_SUBJECT_PREFIX` 로 시작하는 것만).
@@ -111,6 +114,7 @@ Register-ScheduledTask -TaskName "who_moved_my_banner" -Action $act -Trigger $t1
 
 ## 버전 이력
 
+- v1.3 (2026-12-15): 쿠키 창이 늦게 떠도 기다려 닫고 남으면 숨긴 뒤 찍는다, 사라진 컴포넌트를 순번 대신 문구로 짚는다 (기준 캡처 승계도 같은 방식), 같은 site 여러 페이지의 같은 문제는 메일에 한 건으로 묶는다, `--rebaseline` 한 페이지는 복구 알림을 보내지 않는다
 - v1.2 (2026-12-10): `EXTRA_URLS` 는 `TARGET_SITES` 밖 site 라도 본다 (전에는 걸러져 빠졌다)
 - v1.1 (2026-12-10): 기준 때 컴포넌트 캡처를 남겨 메일 본문에 기준 / 지금 이미지를 나란히 넣는다, `--resend` 로 남아 있는 문제 다시 보내기
 - v1.0 (2026-12-09): 첫 공개. 사라짐 · 비어 있음 · 대부분 사라짐 · 열기 실패 감지, 두 번 확인, 중복 방지 · 복구 알림, 메일 폴더 이동, Outlook 멈춤 감지

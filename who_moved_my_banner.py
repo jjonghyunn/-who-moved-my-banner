@@ -1,6 +1,8 @@
 # who_moved_my_banner.py
+# 2026-12-15  Jonghyun Park w/ Claude  - v1.3: 쿠키 창이 늦게 떠도 닫고(남으면 숨김) 찍는다, 사라진 컴포넌트를 순번 대신 문구로 짚는다,
+#                                        같은 site 여러 페이지에서 같은 컴포넌트가 사라지면 메일에 한 건으로 묶는다
 # 2026-12-10  Jonghyun Park w/ Claude  - v1.2: EXTRA_URLS 는 TARGET_SITES 밖 site 라도 본다 (전에는 걸러져 빠졌다)
-# 2026-12-10  Jonghyun Park w/ Claude  - v1.1: 기준 때 컴포넌트 캡처를 남겨 메일 본문에 기준 / 지금 이미지를 나란히 넣는다
+# (이전 버전 이력은 git history / GitHub Releases 참조 - 헤더에는 최근 2개 항목만 남긴다)
 r"""
 who_moved_my_banner - 캠페인 페이지의 컴포넌트가 조용히 사라지거나 비어 버리면 알린다.
 
@@ -15,13 +17,16 @@ who_moved_my_banner - 캠페인 페이지의 컴포넌트가 조용히 사라지
      - 컴포넌트 종류 = 첫 class 토큰 (예: pd-g-offer-product-card-list). IGNORE_TYPES 는 뺀다
   3) 처음 보는 URL 은 지금 상태를 기준(baseline)으로 저장만 한다
   4) 기준과 비교해 알린다
-     - 사라짐: 종류별 개수가 기준보다 줄었다
-     - 비어 있음: 같은 순서의 같은 종류인데 이미지와 링크가 0개가 됐거나 높이가 EMPTY_HEIGHT_RATIO 미만으로 줄었다
+     - 사라짐: 종류별 개수가 기준보다 줄었다. 어느 것이 빠졌는지는 기준과 지금의 문구(문구가 없으면 이미지 파일명)를
+       맞춰 보고 짝이 없는 기준 컴포넌트로 정한다 (같은 문구 먼저, 남은 것은 가장 비슷한 것끼리)
+     - 비어 있음: 위처럼 짝지은 같은 종류인데 이미지와 링크가 0개가 됐거나 높이가 EMPTY_HEIGHT_RATIO 미만으로 줄었다
      - 열기 실패: 페이지가 안 열리거나 컴포넌트를 하나도 못 찾았다
      - 제품, 문구, 이미지가 바뀌는 건 비교하지 않는다
      - 문제가 보이면 페이지를 한 번 더 열어 두 번 다 보일 때만 문제로 친다 (레이지 로딩 오탐 방지)
   5) 새 문제가 있으면 메일 1통 (받는 사람 MAIL_TO, 비우면 나에게만). 같은 문제는 다시 안 보내고, 복구되면 다음 메일에 같이 적는다
-     - 문제 페이지는 전체 캡처를 남겨 메일에 첨부한다
+     - 같은 site 의 여러 페이지에서 같은 컴포넌트(같은 문구)가 같은 상태면 한 건으로 묶고 페이지 목록을 붙인다
+     - 문제 페이지는 전체 캡처를 남겨 메일에 첨부한다 (묶인 건은 첫 페이지 1장)
+     - 쿠키 동의 창은 뜰 때까지 COOKIE_WAIT_MS 기다려 닫고, 그래도 남으면 캡처 전에 COOKIE_HIDE_CSS 로 숨긴다
      - 본문에 기준 때 컴포넌트 캡처와 지금 캡처를 나란히 넣는다 (사라짐은 기준 캡처만)
        기준 캡처는 기준을 잡을 때 컴포넌트마다 한 번 찍어 output/baseline_shots 에 둔다
   6) 기준 갱신: 개수가 늘어난 종류는 새 상태를 기준으로 받아들인다. 줄어든 종류는 기준을 그대로 둔다
@@ -106,6 +111,10 @@ SCROLL_STEP_PX: int = 1200
 SCROLL_WAIT_MS: int = 250
 SETTLE_MS: int = 2_000
 COOKIE_CONSENT_SELECTORS: list[str] = ["#truste-consent-button", ".cookie-bar [an-ac='cookie bar:accept']"]
+COOKIE_WAIT_MS: int = 8_000             # 쿠키 창이 늦게 뜨는 site(fr 등)를 위해 이만큼 기다린다. 안 뜨는 site 는 이만큼 더 걸린다
+# 닫기에 실패해도 캡처에 안 찍히도록 캡처 직전에 숨길 쿠키 창 요소
+COOKIE_HIDE_CSS: str = ("#consent_blackbar, #truste-consent-track, .truste_overlay, .truste_box_overlay, "
+                        ".truste-consent-content, .cookie-bar { display: none !important; }")
 
 # ─── 출력 ──────────────────────────────────────────────────────────
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -181,6 +190,9 @@ _COMPONENTS_JS = r"""
     imgs: el.querySelectorAll('img, picture, video').length,
     links: el.querySelectorAll('a, button').length,
     text: (el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 80),
+    img: (() => { const m = el.querySelector('img');
+                  const s = m ? (m.currentSrc || m.src || '') : '';
+                  return s.split('?')[0].split('/').pop().slice(0, 80); })(),
   }));
 }
 """
@@ -246,6 +258,23 @@ def _capture_components(page, comps: list[dict], comp_dir: Path, prefix: str) ->
             logger.debug("컴포넌트 캡처 실패 %s: %s", c.get("type"), e)
 
 
+def _accept_cookies(page, wait_ms: int) -> bool:
+    """쿠키 동의 버튼을 누른다. wait_ms > 0 이면 버튼이 뜰 때까지 그만큼 기다린다 (fr 은 로드 뒤 늦게 뜬다)."""
+    if not COOKIE_CONSENT_SELECTORS:
+        return False
+    loc = page.locator(", ".join(COOKIE_CONSENT_SELECTORS)).first
+    try:
+        if wait_ms > 0:
+            loc.wait_for(state="visible", timeout=wait_ms)
+        elif not loc.is_visible():
+            return False
+        loc.click(timeout=3_000)
+        page.wait_for_timeout(500)
+        return True
+    except Exception:
+        return False
+
+
 def _open_and_read(browser, url: str, shot: Path | None = None,
                    comp_dir: Path | None = None, comp_prefix: str = "") -> list[dict]:
     kwargs = {"locale": BROWSER_LOCALE, "viewport": BROWSER_VIEWPORT}
@@ -258,18 +287,17 @@ def _open_and_read(browser, url: str, shot: Path | None = None,
         resp = page.goto(url, wait_until="load")
         if resp is not None and resp.status >= 400:
             raise RuntimeError(f"HTTP {resp.status}")
-        for sel in COOKIE_CONSENT_SELECTORS:
-            try:
-                b = page.locator(sel).first
-                if b.is_visible(timeout=1_000):
-                    b.click(timeout=2_000)
-                    break
-            except Exception:
-                pass
+        _accept_cookies(page, COOKIE_WAIT_MS)
         for _ in range(SCROLL_STEPS):
             page.mouse.wheel(0, SCROLL_STEP_PX)
             page.wait_for_timeout(SCROLL_WAIT_MS)
         page.wait_for_timeout(SETTLE_MS)
+        _accept_cookies(page, 0)        # 스크롤 중에 뒤늦게 뜬 경우
+        if COOKIE_HIDE_CSS:
+            try:
+                page.add_style_tag(content=COOKIE_HIDE_CSS)
+            except Exception:
+                pass
         comps = page.evaluate(_COMPONENTS_JS, {"ignore": IGNORE_TYPES, "minH": MIN_COMPONENT_HEIGHT,
                                                "attr": _COMP_ATTR})
         if comp_dir is not None and COMP_SHOTS:
@@ -298,23 +326,62 @@ def compare(base: list[dict], now: list[dict]) -> list[dict]:
                        "detail": f"기준 {len(base)}개 중 {len(now)}개만 보임 (로드 실패일 수도 있음)"})
     for t, bl in by_b.items():
         nl = by_n.get(t, [])
+        pairs, gone, _ = _match(bl, nl)
         if len(nl) < len(bl):
-            gone = bl[len(nl):] if nl else bl
             issues.append({"kind": "사라짐", "type": t, "n": len(bl) - len(nl),
-                           "detail": f"{len(bl)}개 → {len(nl)}개. 기준 때 내용: "
-                                     + " / ".join((g.get('text') or '(글자 없음)')[:50] for g in gone[:3]),
+                           "detail": f"{len(bl)}개 → {len(nl)}개. 사라진 것: "
+                                     + " / ".join(_label(g)[:50] for g in gone[:3]),
+                           "sig": " / ".join(_sig(g) for g in gone),
                            "base_shots": [g["shot"] for g in gone[:COMPARE_MAX_GONE_SHOTS] if g.get("shot")],
                            "now_shot": ""})
-        for i, (b, n) in enumerate(zip(bl, nl), 1):
+        for b, n, i in pairs:
             empty_items = (b["imgs"] + b["links"]) > 0 and (n["imgs"] + n["links"]) == 0
             shrunk = b["h"] >= EMPTY_MIN_BASE_HEIGHT and n["h"] < b["h"] * EMPTY_HEIGHT_RATIO
             if empty_items or shrunk:
                 why = "이미지·링크 0개" if empty_items else f"높이 {b['h']} → {n['h']}px"
                 issues.append({"kind": "비어 있음", "type": t, "n": i,
-                               "detail": f"{i}번째, {why}. 기준 때 내용: {(b.get('text') or '(글자 없음)')[:60]}",
+                               "detail": f"{i}번째, {why}. 기준 때 내용: {_label(b)[:60]}",
+                               "sig": _sig(b),
                                "base_shots": [b["shot"]] if b.get("shot") else [],
                                "now_shot": n.get("shot") or ""})
     return issues
+
+
+def _sig(c: dict) -> str:
+    """컴포넌트를 알아보는 표식 = 문구. 문구가 없으면(이미지 배너) 첫 이미지 파일명."""
+    text = (c.get("text") or "").strip()
+    return text if text else "img:" + (c.get("img") or "")
+
+
+def _label(c: dict) -> str:
+    text = (c.get("text") or "").strip()
+    if text:
+        return text
+    return f"(글자 없음, 이미지 {c['img']})" if c.get("img") else "(글자 없음)"
+
+
+def _match(bl: list[dict], nl: list[dict]) -> tuple[list[tuple[dict, dict, int]], list[dict], list[dict]]:
+    """같은 종류의 기준(bl)과 지금(nl) 컴포넌트를 짝짓는다. 같은 표식 먼저, 남은 것은 가장 비슷한 것끼리.
+    반환: [(기준, 지금, 기준 순번 1부터)], 짝 없는 기준(= 사라진 것), 짝 없는 지금(= 새로 생긴 것)"""
+    from difflib import SequenceMatcher
+    ub, un = list(range(len(bl))), list(range(len(nl)))
+    pairs: list[tuple[int, int]] = []
+    for i in list(ub):
+        for j in un:
+            if _sig(bl[i]) == _sig(nl[j]):
+                pairs.append((i, j))
+                ub.remove(i)
+                un.remove(j)
+                break
+    cand = sorted(((SequenceMatcher(None, _sig(bl[i]), _sig(nl[j])).ratio(), -abs(i - j), i, j)
+                   for i in ub for j in un), reverse=True)
+    for _, _, i, j in cand:
+        if i in ub and j in un:
+            pairs.append((i, j))
+            ub.remove(i)
+            un.remove(j)
+    pairs.sort()
+    return [(bl[i], nl[j], i + 1) for i, j in pairs], [bl[i] for i in ub], [nl[j] for j in un]
 
 
 def issue_key(url: str, it: dict) -> str:
@@ -330,9 +397,10 @@ def merge_baseline(base: list[dict], now: list[dict]) -> list[dict]:
     for c in now:
         by_n.setdefault(c["type"], []).append(c)
     keep_now = {t for t, nl in by_n.items() if len(nl) >= len(by_b.get(t, []))}
-    # 기준 캡처는 처음 찍은 것을 유지한다 (같은 종류, 같은 순번). 기준에 없으면 이번에 찍은 것
+    # 기준 캡처는 처음 찍은 것을 유지한다 (같은 종류에서 _match 로 짝지은 것). 기준에 없으면 이번에 찍은 것
+    # (전에는 순번으로 짝지어, 중간에 새 컴포넌트가 끼면 캡처가 다른 컴포넌트에 붙었다)
     for t in keep_now:
-        for b, n in zip(by_b.get(t, []), by_n[t]):
+        for b, n, _ in _match(by_b.get(t, []), by_n[t])[0]:
             if b.get("shot") or ("shot" in b and "shot" not in n):
                 n["shot"] = b["shot"]
     out = [c for c in now if c["type"] in keep_now]
@@ -427,6 +495,29 @@ def _self_address(ns) -> str:
     return user.Address
 
 
+def _group_rows(rows: list[dict]) -> list[dict]:
+    """같은 site 에서 같은 상태, 같은 종류, 같은 표식(sig)인 문제를 한 건으로 묶는다. 묶인 페이지는 urls, 페이지 캡처는 shots.
+    sig 가 없는 문제(열기 실패, v1.3 전에 저장된 알림)는 묶지 않는다."""
+    groups: dict[tuple, dict] = {}
+    for r in sorted(rows, key=lambda x: (x["site"], x["url"])):
+        k = (r["site"], r["kind"], r["type"], r.get("sig") or "\0" + r["url"])
+        g = groups.get(k)
+        if g is None:
+            groups[k] = g = {**r, "urls": [], "page_shots": []}
+        elif not g.get("base_shots") and r.get("base_shots"):
+            g["base_shots"] = r["base_shots"]
+        g["urls"].append(r["url"])
+        if r.get("page_shot"):
+            g["page_shots"].append(r["page_shot"])
+    return list(groups.values())
+
+
+def _pages_html(g: dict) -> str:
+    import html as _h
+    links = "<br>".join(f'<a href="{_h.escape(u)}">{_h.escape(u)}</a>' for u in g["urls"])
+    return (f"<b>{len(g['urls'])}개 페이지</b><br>" if len(g["urls"]) > 1 else "") + links
+
+
 def _compare_html(rows: list[dict], images: list[tuple[str, Path]]) -> str:
     """새 문제마다 기준 캡처 / 지금 캡처를 나란히. images 에 (cid, 경로) 를 채운다."""
     import html as _h
@@ -450,7 +541,7 @@ def _compare_html(rows: list[dict], images: list[tuple[str, Path]]) -> str:
         right = now_img or ('<span style="color:#c00">사라짐</span>' if r["kind"] == "사라짐"
                             else '<span style="color:#999">캡처 없음</span>')
         out.append(f'<p style="margin:14px 0 4px"><b>{esc(r["site"])}</b> · {esc(r["kind"])} · '
-                   f'<code>{esc(r["type"])}</code><br><a href="{esc(r["url"])}">{esc(r["url"])}</a></p>'
+                   f'<code>{esc(r["type"])}</code><br>{_pages_html(r)}</p>'
                    '<table style="border-collapse:collapse;font-size:9pt" border="1" cellpadding="4">'
                    '<tr style="background:#eee"><th>기준</th><th>지금</th></tr>'
                    f'<tr><td valign="top">{left}</td><td valign="top">{right}</td></tr></table>')
@@ -468,11 +559,12 @@ def _mail_html(new: list[dict], still: list[dict], recovered: list[dict],
         out = ['<table style="border-collapse:collapse;font-size:10pt" border="1" cellpadding="4">'
                '<tr style="background:#eee"><th>site</th><th>페이지</th><th>상태</th><th>컴포넌트</th><th>내용</th></tr>']
         for r in rows:
-            out.append(f'<tr><td>{esc(r["site"])}</td><td><a href="{esc(r["url"])}">{esc(r["url"])}</a></td>'
+            out.append(f'<tr><td>{esc(r["site"])}</td><td>{_pages_html(r)}</td>'
                        f'<td><b>{esc(r["kind"])}</b></td><td>{esc(r["type"])}</td><td>{esc(r["detail"])}</td></tr>')
         out.append("</table>")
         return "".join(out)
 
+    new, still, recovered = _group_rows(new), _group_rows(still), _group_rows(recovered)
     parts = ['<div style="font-family:Malgun Gothic,Arial;font-size:10.5pt">']
     if new:
         parts.append(f"<p><b>새로 발견 {len(new)}건</b></p>" + table(new))
@@ -487,19 +579,24 @@ def _mail_html(new: list[dict], still: list[dict], recovered: list[dict],
     return "".join(parts)
 
 
-def send_mail(new: list[dict], still: list[dict], recovered: list[dict], shots: list[Path],
-              subject_tag: str = "") -> bool:
+def send_mail(new: list[dict], still: list[dict], recovered: list[dict], subject_tag: str = "") -> bool:
     try:
         outlook = _outlook_app()
         ns = outlook.GetNamespace("MAPI")
         mail = outlook.CreateItem(_OL_MAIL_ITEM)
         mail.To = MAIL_TO.strip() or _self_address(ns)
         sites = sorted({r["site"] for r in new + recovered})
+        g_new, g_rec = _group_rows(new), _group_rows(recovered)
         head = []
         if new:
-            head.append(f"새 문제 {len(new)}")
+            head.append(f"새 문제 {len(g_new)}")
         if recovered:
-            head.append(f"복구 {len(recovered)}")
+            head.append(f"복구 {len(g_rec)}")
+        # 묶인 건은 첫 페이지 캡처 1장만 첨부한다
+        shots: list[Path] = []
+        for g in g_new:
+            if g["page_shots"] and Path(g["page_shots"][0]) not in shots:
+                shots.append(Path(g["page_shots"][0]))
         subject = (f"{MAIL_SUBJECT_PREFIX}{subject_tag} {datetime.now():%m-%d %H:%M} "
                    f"{', '.join(head)} ({', '.join(sites)})")
         mail.Subject = subject
@@ -650,7 +747,7 @@ def run(sites_filter: list[str] | None, mail: bool, rebaseline: str | None, rese
         for part in ex.map(worker, [c for c in chunks if c]):
             results.extend(part)
 
-    new, still, shots, hist = [], [], [], []
+    new, still, hist = [], [], []
     open_keys: dict[str, dict] = {}
     for r in results:
         url = r["url"]
@@ -664,20 +761,21 @@ def run(sites_filter: list[str] | None, mail: bool, rebaseline: str | None, rese
                 prev["checked"] = run_at
         for it in r["issues"]:
             k = issue_key(url, it)
-            row = {"site": r["site"], "url": url, **it}
+            row = {"site": r["site"], "url": url, **it, "page_shot": str(r["shot"]) if r["shot"] else ""}
             open_keys[k] = row
             (still if k in alerts else new).append(row)
             hist.append([run_at, r["site"], url, str(len(r["now"] or [])), it["kind"], it["type"], str(it["n"]), it["detail"]])
-        if r["issues"] and r["shot"] and any(issue_key(url, i) not in alerts for i in r["issues"]):
-            shots.append(r["shot"])
         if not r["issues"]:
             hist.append([run_at, r["site"], url, str(len(r["now"] or [])), "정상", "", "", ""])
     target_urls = {u for _, u in targets}
+    # 기준을 다시 잡은 페이지의 열린 알림은 '복구됨' 으로 알리지 않고 지운다 (의도된 변경으로 받아들인 것)
+    rebased = {r["url"] for r in results if r["rebaselined"] and r["now"]}
+    alerts = {k: v for k, v in alerts.items() if v.get("url") not in rebased}
     recovered = [v for k, v in alerts.items() if k not in open_keys and v.get("url") in target_urls]
 
     sent = False
     if mail and MAIL_ON_ISSUE and (new or recovered):
-        sent = send_mail(new, still, recovered, shots, "[재발송]" if resend else "")
+        sent = send_mail(new, still, recovered, "[재발송]" if resend else "")
     if mail and MAIL_ON_ISSUE:
         # 보낸 직후에는 도착을 기다려 옮기고, 보낸 게 없어도 지난 실행에서 못 옮긴 메일이 있으면 옮긴다
         move_alert_mails(MAIL_MOVE_WAIT_SEC if sent else 0)
